@@ -1,6 +1,6 @@
 {
   "name": "@epistery/code-sync",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Keep an epistery service's own git checkout in sync with a branch and self-restart. Poll or trigger; ff-only or reset-hard; install only when deps change.",
   "type": "module",
   "main": "index.mjs",
