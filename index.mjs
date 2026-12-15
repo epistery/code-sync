@@ -54,21 +54,6 @@ async function git(args, cwd) {
   return r.stdout;
 }
 
-// The branch this checkout has checked out, or null (detached HEAD / not a repo).
-// It is the per-instance default for what to track: one shared [code-sync] config
-// serves several checkouts — production on `production`, staging on `main` — and
-// each follows its own branch unless the config names one explicitly.
-async function checkedOutBranch(dir) {
-  const r = await run('git', ['symbolic-ref', '--short', '-q', 'HEAD'], dir).catch(() => null);
-  return r && r.code === 0 && r.stdout ? r.stdout : null;
-}
-
-// What a [code-sync] section means by its branch: the configured one, else the
-// checkout's own, else main.
-async function branchFor(dir, sec) {
-  return sec?.branch || await checkedOutBranch(dir) || 'main';
-}
-
 // `git diff --quiet` exits non-zero exactly when the listed paths changed between
 // the two commits — so we install only when package.json / lockfile actually moved.
 async function depsChanged(dir, before, after) {
@@ -198,8 +183,8 @@ const OFF = new Set(['false', 'no', '0', 'off']);
  * treated as "not configured".
  *
  * `[code-sync]` keys (all optional): enabled (default on when the section exists),
- * branch (default: the branch this checkout has checked out, else main),
- * interval (seconds, 60), advance (ff-only|reset-hard), install (if-changed|always|never).
+ * branch (main), interval (seconds, 60), advance (ff-only|reset-hard),
+ * install (if-changed|always|never).
  *
  * @param {object} opts
  * @param {string} opts.dir                 checkout root (contains .git)
@@ -224,7 +209,7 @@ export async function attach({ dir, section = 'code-sync', onAdvance, logger = c
     logger?.log?.(`[code-sync] [${section}] enabled=false — not tracking`);
     return null;
   }
-  const branch = await branchFor(dir, sec);
+  const branch = sec.branch || 'main';
   const intervalMs = sec.interval ? Math.max(5, parseInt(sec.interval, 10)) * 1000 : 60_000;
   const advance = sec.advance || 'ff-only';
   const install = sec.install || 'if-changed';
@@ -294,7 +279,7 @@ export async function bootstrap({ dir, entry, section = 'code-sync', logger = co
   const enabled = sec && !OFF.has(String(sec.enabled ?? '').toLowerCase());
   if (enabled) {
     try {
-      const res = await reconcile({ dir, branch: await branchFor(dir, sec), advance: sec.advance || 'ff-only' });
+      const res = await reconcile({ dir, branch: sec.branch || 'main', advance: sec.advance || 'ff-only' });
       logger?.log?.(`[code-sync] bootstrap reconciled ${res.before.slice(0, 7)}→${res.after.slice(0, 7)}` +
         `${res.installed ? ' (deps installed)' : ' (deps current)'}`);
     } catch (e) {

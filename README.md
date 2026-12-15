@@ -23,13 +23,7 @@ await attach({
 `attach` reads the `[code-sync]` section from root config (`new Config()` →
 `setPath('/')`). If the section is absent or `enabled=false`, it returns `null` and
 does nothing — so an un-configured box (and dev) is untouched. Otherwise it polls
-`origin/<branch>` and, on an advance, calls `onAdvance`.
-
-**Which branch.** `branch` in `[code-sync]` names it explicitly. Left out, each
-checkout tracks the branch it has checked out (a detached HEAD falls back to `main`).
-That is what lets one shared config serve several instances of one host: the
-production checkout sits on `production`, the staging checkout on `main`, and each
-follows its own. Never throws into the host:
+`origin/<branch>` and, on an advance, calls `onAdvance`. Never throws into the host:
 a config-read failure is logged and treated as "not configured".
 
 A host wires it once (console/relay do this after the server is listening) behind a
