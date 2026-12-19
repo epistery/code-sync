@@ -68,12 +68,19 @@ await bootstrap({ dir: process.cwd(), entry: './index.mjs' });
 so dev and un-managed boxes are untouched and a developer's linked `node_modules` is
 never `npm ci`'d over. When the section is present it:
 
-1. advances the checkout to `origin/<branch>` (ff-only), then
+1. advances the checkout to `origin/<branch>` (ff-only) **if origin answers**, then
 2. ensures `node_modules` matches the **on-disk `package-lock.json`** — keyed to
    *installed-vs-lock*, not to a git advance, so a box already on new code with stale
    deps is still reconciled (the exact case `syncCheckout`'s `if-changed` misses), then
-3. imports the app. If the reconcile fails it logs and **exits non-zero** — systemd
-   retries, and the app never loads against mismatched deps.
+3. imports the app. If the deps cannot be reconciled it logs and **exits non-zero** —
+   systemd retries, and the app never loads against mismatched deps.
+
+**Origin is a network call to a party we do not run.** Every fetch is bounded (30s):
+GitHub can stall a TLS handshake for minutes, and at boot that once held console from
+listening for five (2026-12-19). If origin cannot be reached, or the advance fails, the
+checkout on disk is still whole: bootstrap boots it as it stands, with the deps its own
+lock names, and logs `origin not reached (…) — booting <sha> as checked out`. The poll
+advances it once origin answers. Only mismatched deps refuse a boot.
 
 Run it alongside `attach()` (the live trigger), not instead of it: a live advance
 still installs in the old process and exits; every respawn then reconciles before

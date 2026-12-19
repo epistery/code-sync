@@ -37,19 +37,36 @@ import { Config } from 'epistery';
 // Fail fast instead of hanging on an auth prompt when a remote needs credentials.
 const HOSTILE_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 
-function run(cmd, args, cwd) {
+// How long a fetch from origin may take. Reaching origin is a network call to a
+// party we do not run (GitHub): it can stall on a TLS handshake for minutes. Every
+// call here is bounded, so a stalled remote costs this long and no longer — at boot
+// it would otherwise hold the app from listening at all (2026-12-19: five minutes).
+const FETCH_TIMEOUT_MS = 30_000;
+
+// Run a command; with `timeoutMs`, a child still running at the deadline is killed
+// and the result says so ({ code: null, timedOut: true }) — never a hang. A bounded
+// command runs in its own process group and the whole group is killed: `git fetch`
+// over https hands the transfer to a helper (git-remote-https) that would otherwise
+// outlive git, keep the pipes open, and hold this promise forever.
+function run(cmd, args, cwd, { timeoutMs } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: HOSTILE_ENV, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '';
+    const child = spawn(cmd, args, { cwd, env: HOSTILE_ENV, stdio: ['ignore', 'pipe', 'pipe'], detached: !!timeoutMs });
+    let out = '', err = '', settled = false;
+    const settle = (fn, value) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); fn(value); };
+    const timer = timeoutMs ? setTimeout(() => {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* gone */ } }
+      settle(resolve, { code: null, timedOut: true, stdout: out.trim(), stderr: err.trim() });
+    }, timeoutMs) : null;
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout: out.trim(), stderr: err.trim() }));
+    child.on('error', (e) => settle(reject, e));
+    child.on('close', (code) => settle(resolve, { code, timedOut: false, stdout: out.trim(), stderr: err.trim() }));
   });
 }
 
-async function git(args, cwd) {
-  const r = await run('git', args, cwd);
+async function git(args, cwd, opts) {
+  const r = await run('git', args, cwd, opts);
+  if (r.timedOut) throw new Error(`git ${args.join(' ')} timed out after ${opts.timeoutMs / 1000}s`);
   if (r.code !== 0) throw new Error(`git ${args.join(' ')} failed (exit ${r.code}): ${r.stderr || r.stdout}`);
   return r.stdout;
 }
@@ -104,11 +121,12 @@ function markInstalled(dir) {
  * @param {'ff-only'|'reset-hard'} [opts.advance='ff-only']
  * @param {'if-changed'|'always'|'never'} [opts.install='if-changed']
  * @param {string[]} [opts.installer=['ci','--no-audit','--no-fund']]  npm args
+ * @param {number} [opts.fetchTimeoutMs=30000]  bound on the fetch from origin
  * @returns {Promise<{advanced:boolean, before:string, after:string, installed:boolean}>}
  */
-export async function syncCheckout({ dir, branch = 'main', advance = 'ff-only', install = 'if-changed', installer } = {}) {
+export async function syncCheckout({ dir, branch = 'main', advance = 'ff-only', install = 'if-changed', installer, fetchTimeoutMs = FETCH_TIMEOUT_MS } = {}) {
   if (!dir) throw new Error('code-sync: dir is required');
-  await git(['fetch', 'origin', branch], dir);
+  await git(['fetch', 'origin', branch], dir, { timeoutMs: fetchTimeoutMs });
   const before = await git(['rev-parse', 'HEAD'], dir);
   const target = await git(['rev-parse', `origin/${branch}`], dir);
   if (before === target) return { advanced: false, before, after: before, installed: false };
@@ -218,22 +236,33 @@ export async function attach({ dir, section = 'code-sync', onAdvance, logger = c
 }
 
 /**
- * Make a checkout fit to boot, then leave it: advance to origin/<branch> (like
- * syncCheckout) AND guarantee `node_modules` matches the ON-DISK lock — the second
- * part independent of whether git moved this run. syncCheckout installs only on a
- * git advance, so it cannot heal a box already on new code with stale deps; this
- * does, by comparing installed-vs-lock rather than before-vs-after.
+ * Make a checkout fit to boot, then leave it: advance to origin/<branch> if origin
+ * answers, AND guarantee `node_modules` matches the ON-DISK lock — the second part
+ * independent of whether git moved this run. syncCheckout installs only on a git
+ * advance, so it cannot heal a box already on new code with stale deps; this does,
+ * by comparing installed-vs-lock rather than before-vs-after.
  *
- * Throws (does not swallow) if the advance or install fails — the caller
- * (bootstrap) turns that into a clean non-start so the app never loads half-synced.
+ * What boots is what is checked out, with the deps its own lock names. Advancing is
+ * the poll's job as much as this one's: if origin cannot be reached (or the advance
+ * fails), the checkout on disk is still whole, so it boots as it stands and
+ * `offline` says why it did not move — the poll advances it once origin answers.
+ * Mismatched deps are the one thing that must never load: an install that fails
+ * throws, and the caller (bootstrap) turns that into a clean non-start.
  *
- * @returns {Promise<{advanced:boolean, before:string, after:string, installed:boolean}>}
+ * @returns {Promise<{advanced:boolean, before:string, after:string, installed:boolean, offline:string|null}>}
  */
-export async function reconcile({ dir, branch = 'main', advance = 'ff-only', installer } = {}) {
+export async function reconcile({ dir, branch = 'main', advance = 'ff-only', installer, fetchTimeoutMs = FETCH_TIMEOUT_MS } = {}) {
   if (!dir) throw new Error('code-sync: dir is required');
   // Advance the code but do NOT let syncCheckout decide the install — we own it,
   // keyed to installed-vs-lock so a HEAD that didn't move is still reconciled.
-  const res = await syncCheckout({ dir, branch, advance, install: 'never', installer });
+  let res, offline = null;
+  try {
+    res = await syncCheckout({ dir, branch, advance, install: 'never', installer, fetchTimeoutMs });
+  } catch (e) {
+    offline = e.message;
+    const head = await git(['rev-parse', 'HEAD'], dir);
+    res = { advanced: false, before: head, after: head, installed: false };
+  }
   let installed = false;
   if (!installedMatchesLock(dir)) {
     const args = installer || ['ci', '--no-audit', '--no-fund'];
@@ -242,7 +271,7 @@ export async function reconcile({ dir, branch = 'main', advance = 'ff-only', ins
     markInstalled(dir);
     installed = true;
   }
-  return { ...res, installed };
+  return { ...res, installed, offline };
 }
 
 /**
@@ -280,6 +309,7 @@ export async function bootstrap({ dir, entry, section = 'code-sync', logger = co
   if (enabled) {
     try {
       const res = await reconcile({ dir, branch: sec.branch || 'main', advance: sec.advance || 'ff-only' });
+      if (res.offline) logger?.warn?.(`[code-sync] bootstrap: origin not reached (${res.offline}) — booting ${res.after.slice(0, 7)} as checked out; the poll advances it once origin answers`);
       logger?.log?.(`[code-sync] bootstrap reconciled ${res.before.slice(0, 7)}→${res.after.slice(0, 7)}` +
         `${res.installed ? ' (deps installed)' : ' (deps current)'}`);
     } catch (e) {
